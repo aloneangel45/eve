@@ -1,3 +1,4 @@
+import type { AgentInfoResult } from "#client/agent-info-types.js";
 import type { EveCliSetupStepEvent, EveCliSetupTerminalEvent } from "#cli/telemetry/index.js";
 import { Client } from "#client/index.js";
 import type { DevBootProgressReporter } from "#internal/dev-boot-progress.js";
@@ -34,6 +35,7 @@ export type { DevelopmentTuiTarget } from "./target.js";
 export interface RunDevelopmentTuiInput extends TuiDisplayOptions {
   readonly target: DevelopmentTuiTarget;
   readonly createSession?: () => Promise<SessionHandle>;
+  readonly initialAgentInfo?: AgentInfoResult;
   readonly headers?: Readonly<Record<string, string>>;
   readonly initialInput?: string;
   readonly onboard?: boolean;
@@ -90,6 +92,7 @@ export async function runDevelopmentTui(input: RunDevelopmentTuiInput): Promise<
   const {
     target,
     createSession,
+    initialAgentInfo,
     headers,
     initialInput,
     onboard,
@@ -135,6 +138,7 @@ export async function runDevelopmentTui(input: RunDevelopmentTuiInput): Promise<
   };
   if (createSession !== undefined) {
     options.createSession = createSession;
+    if (initialAgentInfo !== undefined) options.initialAgentInfo = initialAgentInfo;
   } else {
     options.client = client;
     options.serverUrl = serverUrl;

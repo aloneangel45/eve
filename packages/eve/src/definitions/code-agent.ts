@@ -16,6 +16,7 @@ import type { CodeSandbox } from "#runtime/sandbox/code-sandbox.js";
 import type { AgentSandbox, SessionAgent } from "#runtime/sessions/session-agent.js";
 import type { ResolvedDynamicDefinition } from "#runtime/types.js";
 import type {
+  AgentReasoningDefinition,
   PublicAgentDynamicModelResult,
   PublicAgentModelSelectionDefinition,
   SessionUsageLimit,
@@ -59,6 +60,7 @@ export interface CodeAgentDefinition {
     readonly sessionUsage?: SessionUsageLimit | false;
   };
   readonly modelCallsPerStep?: number;
+  readonly reasoning?: AgentReasoningDefinition;
   readonly version?: string;
 }
 
@@ -97,6 +99,7 @@ export function defineAgent(definition: CodeAgentDefinition): SessionAgent {
     settings: () =>
       settingsOf({
         modelCallsPerStep: definition.modelCallsPerStep,
+        reasoning: definition.reasoning,
         sessionTimeoutMs: definition.limits?.sessionTimeoutMs,
         sessionUsage: () => definition.limits?.sessionUsage,
       }),

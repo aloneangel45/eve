@@ -224,6 +224,7 @@ async function agentOf(
     modelCallsPerStep: config?.experimental?.workflow?.modelCallsPerStep,
     name: identity.name,
     nodeId: identity.nodeId,
+    reasoning: config?.reasoning,
     sandbox: resolvedSandbox,
     skills,
     staticInstructions: staticInstructions.length === 0 ? undefined : staticInstructions,

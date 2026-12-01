@@ -393,6 +393,7 @@ export function registerDevelopmentCommand(input: {
             await runTui({
               ...resolveTuiDisplayOptions(options),
               createSession: inProcess.createSession,
+              initialAgentInfo: inProcess.initialAgentInfo,
               initialInput: options.input,
               lifecycle,
               onboard: options.onboard === true,
