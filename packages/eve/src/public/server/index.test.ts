@@ -1,15 +1,19 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { SessionNotActiveError } from "#channel/session-not-active-error.js";
+import { SessionStrandedError } from "#channel/session-stranded-error.js";
 import type { SessionStreamEvent } from "#protocol/session-event.js";
 import { sessions } from "#public/server/index.js";
 
+const assertFollowableSessionMock = vi.fn();
 const dispatchWorkflowSessionCommandMock = vi.fn();
 const prewarmWorkflowSessionMock = vi.fn();
 const readSessionEventHistoryMock = vi.fn();
+const streamSessionEventsMock = vi.fn();
 const getWorldMock = vi.fn();
 
 vi.mock("#execution/workflow-runtime.js", () => ({
+  assertFollowableSession: (...args: unknown[]) => assertFollowableSessionMock(...args),
   dispatchWorkflowSessionCommand: (...args: unknown[]) =>
     dispatchWorkflowSessionCommandMock(...args),
 }));
@@ -18,7 +22,7 @@ vi.mock("#execution/session-prewarm.js", () => ({
 }));
 vi.mock("#execution/session-event-stream.js", () => ({
   readSessionEventHistory: (...args: unknown[]) => readSessionEventHistoryMock(...args),
-  streamSessionEvents: vi.fn(),
+  streamSessionEvents: (...args: unknown[]) => streamSessionEventsMock(...args),
 }));
 vi.mock("#internal/workflow/runtime.js", () => ({
   getWorld: () => getWorldMock(),
@@ -26,9 +30,12 @@ vi.mock("#internal/workflow/runtime.js", () => ({
 
 beforeEach(() => {
   vi.unstubAllEnvs();
+  assertFollowableSessionMock.mockReset();
+  assertFollowableSessionMock.mockResolvedValue(undefined);
   dispatchWorkflowSessionCommandMock.mockReset();
   prewarmWorkflowSessionMock.mockReset();
   readSessionEventHistoryMock.mockReset();
+  streamSessionEventsMock.mockReset();
   getWorldMock.mockReset();
 });
 
@@ -138,5 +145,43 @@ describe("eve/server sessions.prewarm()", () => {
 
     await expect(sessions.prewarm("wrun_session_1")).resolves.toEqual({ status: "unsupported" });
     expect(prewarmWorkflowSessionMock).toHaveBeenCalledWith("wrun_session_1", undefined);
+  });
+});
+
+describe("eve/server sessions.attach()", () => {
+  it("defers the follow check until iteration starts and rejects stranded follows before reading", async () => {
+    const stranded = new SessionStrandedError({ eveVersion: "1.5.0" });
+    assertFollowableSessionMock.mockRejectedValueOnce(stranded);
+
+    const reader = sessions.attach("wrun_stranded");
+    const iterable = reader.stream();
+
+    expect(assertFollowableSessionMock).not.toHaveBeenCalled();
+    expect(streamSessionEventsMock).not.toHaveBeenCalled();
+
+    const iterator = iterable[Symbol.asyncIterator]();
+    await expect(iterator.next()).rejects.toBe(stranded);
+    expect(assertFollowableSessionMock).toHaveBeenCalledWith("wrun_stranded");
+    expect(streamSessionEventsMock).not.toHaveBeenCalled();
+  });
+
+  it("streams recorded history directly when follow is false", async () => {
+    const event: SessionStreamEvent = {
+      data: { deliveryId: "del_1" },
+      meta: { at: "2026-11-23T00:00:00.000Z", position: { index: 0, line: 1 } },
+      type: "delivery.admitted",
+    };
+    streamSessionEventsMock.mockImplementationOnce(async function* () {
+      yield event;
+    });
+
+    const events: SessionStreamEvent[] = [];
+    for await (const item of sessions.attach("wrun_stranded").stream({ follow: false })) {
+      events.push(item);
+    }
+
+    expect(assertFollowableSessionMock).not.toHaveBeenCalled();
+    expect(streamSessionEventsMock).toHaveBeenCalledWith("wrun_stranded", { follow: false });
+    expect(events).toEqual([event]);
   });
 });

@@ -2,13 +2,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { installWorkflowHost } from "#execution/workflow-host/host.js";
 
 import { RunExpiredError } from "#compiled/@workflow/errors/index.js";
+import { EVE_VERSION_ATTRIBUTE } from "#execution/eve-workflow-attributes.js";
+import { resolveInstalledPackageInfo } from "#internal/application/package.js";
 import type { StoredLine } from "#protocol/session-events/envelope.js";
 import type { SessionStreamEvent } from "#protocol/session-event.js";
 import { sessions } from "#public/server/index.js";
 
 const getRunMock = vi.fn();
 const getRunMetadataMock = vi.fn();
+const getHookByTokenMock = vi.fn();
 vi.mock("#compiled/@workflow/core/runtime.js", () => ({
+  getHookByToken: (...args: unknown[]) => getHookByTokenMock(...args),
   getRun: (...args: unknown[]) => getRunMock(...args),
   getWorld: async () => ({ runs: { get: getRunMetadataMock } }),
 }));
@@ -69,14 +73,33 @@ async function collect(iterable: AsyncIterable<SessionStreamEvent>) {
 }
 
 beforeEach(() => {
-  getRunMetadataMock.mockResolvedValue({ status: "running" });
+  getHookByTokenMock.mockResolvedValue({ runId: "wrun_1" });
+  getRunMetadataMock.mockResolvedValue({
+    status: "running",
+    attributes: { [EVE_VERSION_ATTRIBUTE]: resolveInstalledPackageInfo().version },
+  });
 });
 afterEach(() => {
+  getHookByTokenMock.mockReset();
   getRunMock.mockReset();
   getRunMetadataMock.mockReset();
 });
 
 describe("sessions.attach().stream()", () => {
+  it("rejects following an expired session even when stored chunks remain", async () => {
+    const stream = mockSessionStream(storedLines(2));
+    const expiredAt = new Date("2020-01-01T00:00:00.000Z");
+    getRunMetadataMock.mockResolvedValue({ status: "completed", expiredAt });
+
+    const read = collect(sessions.attach("wrun_1").stream());
+    await expect(read).rejects.toBeInstanceOf(RunExpiredError);
+    await expect(read).rejects.toMatchObject({
+      runId: "wrun_1",
+      runStatus: "completed",
+      expiredAt,
+    });
+    expect(stream.startIndexes).toEqual([]);
+  });
   it("rejects expired history even when stored chunks remain", async () => {
     const stream = mockSessionStream(storedLines(2));
     const expiredAt = new Date("2020-01-01T00:00:00.000Z");
