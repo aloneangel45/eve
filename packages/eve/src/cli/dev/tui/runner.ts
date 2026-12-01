@@ -456,12 +456,11 @@ export class EveTUIRunner {
     const headerInfo =
       this.#appRoot === undefined ? info : normalizeLocalModelEndpoint(info, process.env);
     this.#agentInfo = headerInfo;
-    const serverUrl = this.#serverUrl;
-    if (serverUrl === undefined || this.#startupActive) return headerInfo;
+    if (this.#startupActive) return headerInfo;
 
     const header: AgentTUIAgentHeader = {
       name: this.#name,
-      serverUrl,
+      serverUrl: this.#serverUrl ?? "",
       localDevelopment: this.#appRoot !== undefined,
     };
     if (headerInfo !== undefined) header.info = headerInfo;
