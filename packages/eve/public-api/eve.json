@@ -28,6 +28,8 @@
   "DynamicTurn",
   "EveLanguageModel",
   "Memo",
+  "ModelCompaction",
+  "ModelCompactionInput",
   "Occurrence",
   "RemoteAgentDefinition",
   "RemoteAgentDefinitionInput",

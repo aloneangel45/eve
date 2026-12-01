@@ -11,6 +11,8 @@ export {
   type AgentWorkflowRetentionDefinition,
   type AgentWorkflowWorldDefinition,
   type DefinedAgent,
+  type ModelCompaction,
+  type ModelCompactionInput,
   type SessionUsageLimit,
   type DynamicSubagentDefinition,
   type DynamicLocalSubagentDefinition,

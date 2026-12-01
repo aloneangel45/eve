@@ -1,3 +1,4 @@
+import type { ModelCompactionInput } from "#shared/compaction-strategy.js";
 import type {
   PublicAgentDefinition,
   PublicAgentStaticModelDefinition,
@@ -29,6 +30,7 @@ export type {
   PublicAgentStaticModelDefinition as AgentStaticModelDefinition,
   PublicAgentCompactionDefinition as AgentCompactionDefinition,
 } from "#shared/agent-definition.js";
+export type { ModelCompaction, ModelCompactionInput } from "#shared/compaction-strategy.js";
 
 /**
  * Additive public agent configuration authored in `agent.ts`.
@@ -41,6 +43,9 @@ export type {
  * channel uses to gate its `fetch` handler.
  */
 export type AgentDefinition = PublicAgentDefinition;
+
+/** A model id that is only a `string`, such as one read from a variable, has nothing to check a strategy against. */
+type ModelIdToCheck<TModel extends string> = string extends TModel ? never : NoInfer<TModel>;
 
 /** Literal-preserving value returned by {@link defineAgent}, carrying its brand. */
 export type DefinedAgent<TAgent extends AgentDefinition = AgentDefinition> = TAgent & {
@@ -88,8 +93,11 @@ export const defineDynamic = defineDynamicBase;
  * at compile time from `manifest.agentId` (the package name or app-root
  * basename), so do not author a `name` field.
  */
-export function defineAgent<TAgent extends AgentDefinition>(
-  definition: ExactDefinition<TAgent, AgentDefinition>,
+export function defineAgent<TAgent extends AgentDefinition, TModel extends string = never>(
+  definition: ExactDefinition<TAgent, AgentDefinition> & {
+    readonly model?: TModel | AgentDefinition["model"];
+    readonly experimental?: { readonly compaction?: ModelCompactionInput<ModelIdToCheck<TModel>> };
+  },
 ): DefinedAgent<TAgent>;
 export function defineAgent(definition: AgentDefinition): DefinedAgent {
   Object.defineProperty(definition, DEFINED_AGENT, { configurable: true, value: true });
