@@ -6,8 +6,11 @@ import type {
   GitHubCheckSuiteWebhookEvent,
   GitHubCiEvent,
   GitHubCommentTrigger,
+  GitHubCommitStatusState,
+  GitHubCommitStatusWebhookEvent,
   GitHubConversationKind,
   GitHubConversationRef,
+  GitHubDelivery,
   GitHubInboundEvent,
   GitHubInboundEventBase,
   GitHubIssueComment,
@@ -31,6 +34,9 @@ export type {
   GitHubCiWebhookEvent,
   GitHubComment,
   GitHubCommentTrigger,
+  GitHubCommitStatusEvent,
+  GitHubCommitStatusState,
+  GitHubCommitStatusWebhookEvent,
   GitHubConversationKind,
   GitHubConversationRef,
   GitHubDelivery,
@@ -47,6 +53,7 @@ export type {
   GitHubPullRequestWebhookEvent,
   GitHubRepositoryRef,
   GitHubUser,
+  GitHubWebhookEvent,
   GitHubWorkflowRunEvent,
   GitHubWorkflowRunWebhookEvent,
 } from "#public/channels/github/inbound-types.js";
@@ -102,20 +109,25 @@ export function extractGitHubCommentTrigger(input: {
   return { kind: "mention", message, token: mention[0] };
 }
 
-export function parseGitHubWebhookEvent(input: {
+const INFERRED_DELIVERY_ID_PREFIX = "inferred:";
+
+export interface GitHubWebhookEnvelope {
+  readonly delivery: GitHubDelivery;
+  readonly installationId: number | undefined;
+  readonly raw: JsonObject;
+  readonly repository: GitHubRepositoryRef | null;
+  readonly sender: GitHubUser | null;
+}
+
+export function parseGitHubWebhookEnvelope(input: {
   readonly body: string;
   readonly contentType?: string;
   readonly headers: Headers;
-}): GitHubInboundEvent | null {
+}): GitHubWebhookEnvelope | null {
   const raw = decodePayload(input.body, input.contentType);
   const eventName = readHeader(input.headers, "x-github-event") ?? inferGitHubWebhookEventName(raw);
   if (eventName === null) return null;
-
-  const repository = normalizeRepository(raw.repository);
-  const sender = normalizeUser(raw.sender);
-  if (repository === null || sender === undefined) return null;
-
-  const base = {
+  return {
     delivery: {
       event: eventName,
       hookId: readHeader(input.headers, "x-github-hook-id") ?? readGitHubHookId(raw),
@@ -123,9 +135,22 @@ export function parseGitHubWebhookEvent(input: {
     },
     installationId: readInstallationId(raw.installation),
     raw,
-    repository,
-    sender,
+    repository: normalizeRepository(raw.repository),
+    sender: normalizeUser(raw.sender) ?? null,
   };
+}
+
+export function isInferredGitHubDeliveryId(deliveryId: string): boolean {
+  return deliveryId.startsWith(INFERRED_DELIVERY_ID_PREFIX);
+}
+
+export function parseGitHubInboundEvent(
+  envelope: GitHubWebhookEnvelope,
+): GitHubInboundEvent | null {
+  const { repository, sender, ...rest } = envelope;
+  if (repository === null || sender === null) return null;
+  const eventName = envelope.delivery.event;
+  const base = { ...rest, repository, sender };
 
   if (eventName === "ping") return { ...base, kind: "ping" };
   if (eventName === "issue_comment") return parseIssueCommentEvent(base);
@@ -137,7 +162,17 @@ export function parseGitHubWebhookEvent(input: {
   if (eventName === "check_suite") return parseCheckSuiteEvent(base);
   if (eventName === "check_run") return parseCheckRunEvent(base);
   if (eventName === "workflow_run") return parseWorkflowRunEvent(base);
+  if (eventName === "status") return parseCommitStatusEvent(base);
   return null;
+}
+
+export function parseGitHubWebhookEvent(input: {
+  readonly body: string;
+  readonly contentType?: string;
+  readonly headers: Headers;
+}): GitHubInboundEvent | null {
+  const envelope = parseGitHubWebhookEnvelope(input);
+  return envelope === null ? null : parseGitHubInboundEvent(envelope);
 }
 
 export function inferGitHubWebhookEventName(raw: JsonObject): string | null {
@@ -149,6 +184,7 @@ export function inferGitHubWebhookEventName(raw: JsonObject): string | null {
   if (isObject(raw.check_suite)) return "check_suite";
   if (isObject(raw.check_run)) return "check_run";
   if (isObject(raw.workflow_run)) return "workflow_run";
+  if (typeof raw.state === "string" && typeof raw.sha === "string") return "status";
   if (isObject(raw.issue)) return "issues";
   if (isObject(raw.pull_request) && !isObject(raw.review)) return "pull_request";
   return null;
@@ -165,9 +201,10 @@ export function inferGitHubDeliveryId(eventName: string, raw: JsonObject): strin
     readObjectNumber(raw.check_run, "id") ??
     readObjectNumber(raw.workflow_run, "id") ??
     readObjectNumber(raw.hook, "id") ??
+    readObjectNumber(raw, "id") ??
     "unknown";
   const action = readAction(raw) || "unknown";
-  return `inferred:${eventName}:${id}:${action}`;
+  return `${INFERRED_DELIVERY_ID_PREFIX}${eventName}:${id}:${action}`;
 }
 
 function readHeader(headers: Headers, name: string): string | undefined {
@@ -374,6 +411,47 @@ function parseWorkflowRunEvent(base: GitHubInboundEventBase): GitHubWorkflowRunW
     kind: "workflow_run",
     workflowRun: { ...workflowRun, workflowRunId },
   };
+}
+
+function parseCommitStatusEvent(
+  base: GitHubInboundEventBase,
+): GitHubCommitStatusWebhookEvent | null {
+  const raw = base.raw;
+  const statusId = readId(raw);
+  const headSha = readNullableString(raw.sha);
+  const context = readNullableString(raw.context);
+  if (statusId === null || headSha === null || context === null) return null;
+  if (!isCommitStatusState(raw.state)) return null;
+  return {
+    ...base,
+    conversation: ciConversation([]),
+    kind: "status",
+    status: {
+      context,
+      description: readNullableString(raw.description),
+      headSha,
+      pullRequests: [],
+      raw,
+      state: raw.state,
+      statusId,
+      targetUrl: readNullableString(raw.target_url),
+    },
+  };
+}
+
+export function withCommitStatusPullRequests(
+  event: GitHubCommitStatusWebhookEvent,
+  pullRequests: readonly number[],
+): GitHubCommitStatusWebhookEvent {
+  return {
+    ...event,
+    conversation: ciConversation(pullRequests),
+    status: { ...event.status, pullRequests },
+  };
+}
+
+function isCommitStatusState(value: unknown): value is GitHubCommitStatusState {
+  return value === "error" || value === "failure" || value === "pending" || value === "success";
 }
 
 function normalizeCiEvent(webhook: JsonObject, raw: JsonObject, app: GitHubAppRef): GitHubCiEvent {

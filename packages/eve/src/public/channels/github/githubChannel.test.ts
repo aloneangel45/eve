@@ -102,13 +102,17 @@ function makeEvent<T extends SessionEvent["type"]>(type: T, data: unknown): Sess
   return { data, type } as SessionEvent;
 }
 
-function signedRequest(event: string, payload: Record<string, unknown>): Request {
+function signedRequest(
+  event: string,
+  payload: Record<string, unknown>,
+  deliveryId = "delivery-1",
+): Request {
   const body = JSON.stringify(payload);
   return new Request("https://example.com/eve/v1/github", {
     body,
     headers: {
       "content-type": "application/json",
-      "x-github-delivery": "delivery-1",
+      "x-github-delivery": deliveryId,
       "x-github-event": event,
       "x-hub-signature-256": signGitHubWebhookBody(body, SECRET),
     },
@@ -843,6 +847,437 @@ describe("githubChannel", () => {
         message: "GitHub CI event cannot dispatch without an associated pull request",
       }),
     );
+  });
+
+  describe("status webhooks", () => {
+    const headSha = "d".repeat(40);
+    const commitPullsUrl = `https://github.test/repos/vercel/eve/commits/${headSha}/pulls`;
+    const statusPayload = basePayload({
+      branches: [{ commit: { sha: headSha }, name: "feature", protected: false }],
+      commit: { sha: headSha },
+      context: "Vercel",
+      description: "Deployment has completed",
+      id: 9001,
+      sha: headSha,
+      state: "success",
+      target_url: "https://vercel.test/deployments/1",
+    });
+
+    function statusFetch(commitPulls: () => Response) {
+      const prContext = prContextFetch();
+      return vi.fn((input: Request | URL | string): Promise<Response> =>
+        String(input) === commitPullsUrl ? Promise.resolve(commitPulls()) : prContext(input),
+      );
+    }
+
+    function statusChannel(
+      fetchMock: ReturnType<typeof statusFetch>,
+      hook?: (conversation: unknown, status: unknown) => void,
+    ) {
+      return githubChannel({
+        api: { apiBaseUrl: "https://github.test", fetch: fetchMock },
+        credentials: { installationToken: "ghs_test", webhookSecret: SECRET },
+        ...(hook !== undefined && {
+          onStatus(ctx, status) {
+            hook(ctx.conversation, status);
+            return { auth: defaultGitHubAuth(ctx) };
+          },
+        }),
+      });
+    }
+
+    it("dispatches opt-in onStatus hooks on the first open pull request of the commit", async () => {
+      const fetchMock = statusFetch(
+        () =>
+          new Response(
+            JSON.stringify([
+              { number: 5, state: "closed" },
+              { number: 7, state: "open" },
+              { number: 9, state: "open" },
+            ]),
+          ),
+      );
+      const hook = vi.fn();
+
+      const { send } = await firePost(
+        statusChannel(fetchMock, hook),
+        signedRequest("status", statusPayload),
+      );
+
+      expect(fetchMock.mock.calls[0]?.[0]).toBe(commitPullsUrl);
+      expect(hook).toHaveBeenCalledWith(
+        { issueNumber: null, kind: "pull_request", pullRequestNumber: 7 },
+        expect.objectContaining({
+          context: "Vercel",
+          description: "Deployment has completed",
+          headSha,
+          pullRequests: [7, 9],
+          state: "success",
+          statusId: 9001,
+          targetUrl: "https://vercel.test/deployments/1",
+        }),
+      );
+      expect(send).toHaveBeenCalledTimes(1);
+      const [continuationToken, input] = send.mock.calls[0]!;
+      expect(input.message).toContain("Commit status success: Vercel (Deployment has completed)");
+      expect(continuationToken).toBe("repo:123:pull:7");
+      expect(input).toMatchObject({
+        state: {
+          conversationKind: "pull_request",
+          headSha,
+          issueNumber: 7,
+          pullRequestNumber: 7,
+        },
+      });
+    });
+
+    it.each([
+      {
+        lookupFailures: 1,
+        name: "fails",
+        response: () => new Response("{}", { status: 500 }),
+      },
+      {
+        lookupFailures: 0,
+        name: "finds only a merged pull request",
+        response: () => new Response(JSON.stringify([{ number: 5, state: "closed" }])),
+      },
+    ])(
+      "invokes onStatus with no pull requests when the lookup $name",
+      async ({ lookupFailures, response }) => {
+        const logs = captureLogRecords();
+        const hook = vi.fn();
+
+        const { send } = await firePost(
+          statusChannel(statusFetch(response), hook),
+          signedRequest("status", statusPayload),
+        );
+
+        expect(hook).toHaveBeenCalledWith(
+          { issueNumber: null, kind: "pull_request", pullRequestNumber: null },
+          expect.objectContaining({ headSha, pullRequests: [] }),
+        );
+        expect(send).not.toHaveBeenCalled();
+        expect(logs.records).toContainEqual(
+          expect.objectContaining({
+            level: "warn",
+            message: "GitHub CI event cannot dispatch without an associated pull request",
+          }),
+        );
+        expect(
+          logs.records.filter(
+            (record) =>
+              record.message === "GitHub commit status pull-request lookup failed — swallowed",
+          ),
+        ).toHaveLength(lookupFailures);
+      },
+    );
+
+    it("ignores status webhooks without calling GitHub when onStatus is absent", async () => {
+      const fetchMock = statusFetch(
+        () => new Response(JSON.stringify([{ number: 7, state: "open" }])),
+      );
+
+      const { response, send } = await firePost(
+        statusChannel(fetchMock),
+        signedRequest("status", statusPayload),
+      );
+
+      expect(await response.json()).toEqual({ ignored: true, ok: true });
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(send).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("onEvent", () => {
+    const editedComment = basePayload({
+      action: "edited",
+      comment: { body: "@testbot please retry", id: 10, user: { id: 1, login: "octocat" } },
+      issue: { number: 5 },
+    });
+    const mergeGroup = {
+      action: "checks_requested",
+      installation: { id: 55 },
+      merge_group: { head_sha: "e".repeat(40) },
+      repository: {
+        full_name: "vercel/eve",
+        id: 123,
+        name: "eve",
+        owner: { login: "vercel" },
+      },
+      sender: { id: 1, login: "octocat", type: "User" },
+    };
+
+    it("receives edited comments that no typed hook claims", async () => {
+      const onEvent = vi.fn();
+      const channel = githubChannel({ credentials: { webhookSecret: SECRET }, onEvent });
+
+      const { response, send } = await firePost(
+        channel,
+        signedRequest("issue_comment", editedComment),
+      );
+
+      expect(await response.json()).toEqual({ ok: true });
+      expect(onEvent).toHaveBeenCalledTimes(1);
+      const [ctx, event] = onEvent.mock.calls[0]!;
+      expect(event).toEqual({ action: "edited", name: "issue_comment", payload: editedComment });
+      expect(ctx.delivery).toMatchObject({ event: "issue_comment", id: "delivery-1" });
+      expect(ctx.repository).toMatchObject({ fullName: "vercel/eve" });
+      expect(ctx.installationId).toBe(55);
+      expect(send).not.toHaveBeenCalled();
+    });
+
+    it("leaves created comments to onComment and never calls onEvent for them", async () => {
+      const onEvent = vi.fn();
+      const onComment = vi.fn(() => null);
+      const channel = githubChannel({
+        credentials: { webhookSecret: SECRET },
+        onComment,
+        onEvent,
+      });
+
+      await firePost(
+        channel,
+        signedRequest("issue_comment", { ...editedComment, action: "created" }),
+      );
+
+      expect(onComment).toHaveBeenCalledTimes(1);
+      expect(onEvent).not.toHaveBeenCalled();
+    });
+
+    it("never calls onEvent for ping", async () => {
+      const onEvent = vi.fn();
+      const channel = githubChannel({ credentials: { webhookSecret: SECRET }, onEvent });
+
+      const { response } = await firePost(channel, signedRequest("ping", basePayload({})));
+
+      expect(response.status).toBe(200);
+      expect(onEvent).not.toHaveBeenCalled();
+    });
+
+    it("receives issues events when onIssue is unset and defers to onIssue when set", async () => {
+      const onEvent = vi.fn();
+      const payload = basePayload({ action: "opened", issue: { number: 5, title: "Bug" } });
+
+      await firePost(
+        githubChannel({ credentials: { webhookSecret: SECRET }, onEvent }),
+        signedRequest("issues", payload),
+      );
+      expect(onEvent).toHaveBeenCalledTimes(1);
+
+      onEvent.mockClear();
+      await firePost(
+        githubChannel({ credentials: { webhookSecret: SECRET }, onEvent, onIssue: () => null }),
+        signedRequest("issues", payload),
+      );
+      expect(onEvent).not.toHaveBeenCalled();
+    });
+
+    it("receives status webhooks only when onStatus is unset", async () => {
+      const onEvent = vi.fn();
+      const payload = basePayload({
+        context: "ci",
+        id: 1,
+        sha: "f".repeat(40),
+        state: "success",
+      });
+
+      await firePost(
+        githubChannel({ credentials: { webhookSecret: SECRET }, onEvent }),
+        signedRequest("status", payload),
+      );
+
+      expect(onEvent).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ action: null, name: "status" }),
+      );
+    });
+
+    it("hands events without a typed shape and organization webhooks to onEvent", async () => {
+      const onEvent = vi.fn();
+      const channel = githubChannel({ credentials: { webhookSecret: SECRET }, onEvent });
+
+      await firePost(channel, signedRequest("merge_group", mergeGroup));
+      await firePost(
+        channel,
+        signedRequest(
+          "organization",
+          { action: "member_added", installation: { id: 55 }, organization: { login: "vercel" } },
+          "delivery-org",
+        ),
+      );
+
+      expect(onEvent).toHaveBeenCalledTimes(2);
+      expect(onEvent.mock.calls[0]![1]).toMatchObject({
+        action: "checks_requested",
+        name: "merge_group",
+      });
+      const [orgCtx, orgEvent] = onEvent.mock.calls[1]!;
+      expect(orgEvent).toMatchObject({ action: "member_added", name: "organization" });
+      expect(orgCtx.repository).toBeNull();
+      expect(orgCtx.sender).toBeNull();
+      expect(orgCtx.github.installationId).toBe(55);
+    });
+
+    it("ignores unclaimed events when onEvent is unset", async () => {
+      const channel = githubChannel({ credentials: { webhookSecret: SECRET } });
+
+      const { response } = await firePost(channel, signedRequest("merge_group", mergeGroup));
+
+      expect(await response.json()).toEqual({ ignored: true, ok: true });
+    });
+
+    it("runs the handler once when GitHub redelivers the same delivery id", async () => {
+      const onEvent = vi.fn();
+      const channel = githubChannel({ credentials: { webhookSecret: SECRET }, onEvent });
+
+      await firePost(channel, signedRequest("merge_group", mergeGroup, "delivery-redelivered"));
+      const { response } = await firePost(
+        channel,
+        signedRequest("merge_group", mergeGroup, "delivery-redelivered"),
+      );
+      await firePost(channel, signedRequest("merge_group", mergeGroup, "delivery-other"));
+
+      expect(await response.json()).toEqual({ ok: true });
+      expect(onEvent).toHaveBeenCalledTimes(2);
+    });
+
+    it("does not dedupe deliveries whose id eve had to infer", async () => {
+      const onEvent = vi.fn();
+      const channel = githubChannel({ credentials: { webhookSecret: SECRET }, onEvent });
+
+      await firePost(channel, signedRequestWithoutGitHubHeaders(editedComment));
+      await firePost(channel, signedRequestWithoutGitHubHeaders(editedComment));
+
+      expect(onEvent).toHaveBeenCalledTimes(2);
+    });
+
+    it("sends a turn to an explicit target with the delivery id as idempotency key", async () => {
+      const channel = githubChannel({
+        credentials: { webhookSecret: SECRET },
+        async onEvent(ctx) {
+          await ctx.send("merge queue checks started", {
+            auth: null,
+            idempotencyKey: ctx.delivery.id,
+            target: {
+              installationId: ctx.installationId,
+              owner: "vercel",
+              pullRequestNumber: 7,
+              repo: "eve",
+              repositoryId: 123,
+            },
+          });
+        },
+      });
+
+      const { send } = await firePost(channel, signedRequest("merge_group", mergeGroup));
+
+      expect(send).toHaveBeenCalledTimes(1);
+      const [continuationToken, input] = send.mock.calls[0]!;
+      expect(continuationToken).toBe("repo:123:pull:7");
+      expect(input).toMatchObject({
+        idempotencyKey: "delivery-1",
+        message: "merge queue checks started",
+        state: { conversationKind: "pull_request", owner: "vercel", pullRequestNumber: 7 },
+      });
+    });
+
+    it("logs a throwing handler and still acknowledges the webhook", async () => {
+      const logs = captureLogRecords();
+      const channel = githubChannel({
+        credentials: { webhookSecret: SECRET },
+        onEvent() {
+          throw new Error("boom");
+        },
+      });
+
+      const { response } = await firePost(channel, signedRequest("merge_group", mergeGroup));
+
+      expect(response.status).toBe(200);
+      expect(logs.records).toContainEqual(
+        expect.objectContaining({ level: "error", message: "GitHub event handler failed" }),
+      );
+    });
+
+    it("lets the handler call the GitHub API for the installation", async () => {
+      const fetchMock = vi.fn(() => Promise.resolve(new Response(JSON.stringify({ ok: 1 }))));
+      const channel = githubChannel({
+        api: { apiBaseUrl: "https://github.test", fetch: fetchMock },
+        credentials: { installationToken: "ghs_test", webhookSecret: SECRET },
+        async onEvent(ctx) {
+          await ctx.github.request({ method: "POST", path: "/repos/vercel/eve/issues/5/comments" });
+        },
+      });
+
+      await firePost(channel, signedRequest("merge_group", mergeGroup));
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(String((fetchMock.mock.calls[0] as unknown[])[0])).toBe(
+        "https://github.test/repos/vercel/eve/issues/5/comments",
+      );
+    });
+  });
+
+  describe("retry deduplication", () => {
+    it("gives typed hook turns an idempotency key derived from the delivery id", async () => {
+      const channel = githubChannel({
+        credentials: { webhookSecret: SECRET },
+        onIssue: (ctx) => ({ auth: defaultGitHubAuth(ctx) }),
+      });
+
+      const { send } = await firePost(
+        channel,
+        signedRequest(
+          "issues",
+          basePayload({ action: "opened", issue: { number: 5, title: "Bug" } }),
+          "delivery-typed",
+        ),
+      );
+
+      expect(send.mock.calls[0]![1]).toMatchObject({ idempotencyKey: "eve:github:delivery-typed" });
+    });
+
+    it("hashes a delivery id that is too long for an idempotency key", async () => {
+      const channel = githubChannel({
+        credentials: { webhookSecret: SECRET },
+        onIssue: (ctx) => ({ auth: defaultGitHubAuth(ctx) }),
+      });
+
+      const { send } = await firePost(
+        channel,
+        signedRequest(
+          "issues",
+          basePayload({ action: "opened", issue: { number: 5, title: "Bug" } }),
+          "d".repeat(300),
+        ),
+      );
+
+      const key = send.mock.calls[0]![1].idempotencyKey as string;
+      expect(key.startsWith("eve:github:")).toBe(true);
+      expect(key.length).toBeLessThan(200);
+    });
+
+    it("sends no idempotency key when eve inferred the delivery id", async () => {
+      const channel = githubChannel({
+        botName: "testbot",
+        credentials: { webhookSecret: SECRET },
+        onComment: (ctx) => ({ auth: defaultGitHubAuth(ctx) }),
+      });
+
+      const { send } = await firePost(
+        channel,
+        signedRequestWithoutGitHubHeaders(
+          basePayload({
+            action: "created",
+            comment: { body: "@testbot hi", id: 10, user: { id: 1, login: "octocat" } },
+            issue: { number: 5 },
+          }),
+        ),
+      );
+
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(send.mock.calls[0]![1].idempotencyKey).toBeUndefined();
+    });
   });
 
   it("ignores issue, pull request, and CI webhooks without opt-in hooks", async () => {
