@@ -10,7 +10,7 @@ import {
   startInProcessHttpServer,
   type InProcessHttpServerHandle,
 } from "#cli/dev/in-process-http.js";
-import { NeedsBuildError } from "#embed/needs-build-error.js";
+import type { SessionAuthContext } from "#context/keys.js";
 import { createSession, type EmbeddedSession } from "#embed/session.js";
 import { watchAgent, type WatchAgentReloadEvent, type WatchedAgent } from "#embed/watch-agent.js";
 import type {
@@ -18,9 +18,18 @@ import type {
   DevelopmentServerHandle,
   DevelopmentServerOptions,
 } from "#internal/nitro/host/types.js";
+import { installInProcessLocalDevCapability } from "#runtime/local-dev-capability.js";
 import { codeSandbox } from "#runtime/sandbox/code-sandbox.js";
 import { HostSandbox } from "#sandbox/providers/host.js";
 import type { SessionHandle } from "#shared/session.js";
+import type { NeedsBuildError } from "#embed/needs-build-error.js";
+
+const LOCAL_DEV_IDENTITY: SessionAuthContext = {
+  attributes: {},
+  authenticator: "local-dev",
+  principalId: "local-dev",
+  principalType: "local-dev",
+};
 
 export interface InProcessDevHandle {
   readonly watched: WatchedAgent;
@@ -57,19 +66,45 @@ export async function startInProcessDev(
   const sandbox = codeSandbox(HostSandbox.environment({ cwd: options.appRoot }), {
     appRoot: options.appRoot,
   });
-  const watched = await watchAgent(agentRoot, {
+  const previousEveDev = process.env.EVE_DEV;
+  const restoreEveDev = () => {
+    if (previousEveDev === undefined) {
+      delete process.env.EVE_DEV;
+    } else {
+      process.env.EVE_DEV = previousEveDev;
+    }
+  };
+  process.env.EVE_DEV = "1";
+  let watched: WatchedAgent;
+  try {
+    watched = await watchAgent(agentRoot, {
+      appRoot: options.appRoot,
+      developmentExtensions: options.developmentExtensions ?? defaultDevelopmentExtensions(),
+      onError: options.onError,
+      onNeedsBuild: options.onNeedsBuild,
+      onReload: options.onReload,
+      sandbox,
+    });
+  } catch (error) {
+    restoreEveDev();
+    throw error;
+  }
+  const restoreCapability = installInProcessLocalDevCapability({
     appRoot: options.appRoot,
-    developmentExtensions: options.developmentExtensions ?? defaultDevelopmentExtensions(),
-    onError: options.onError,
-    onNeedsBuild: options.onNeedsBuild,
-    onReload: options.onReload,
-    sandbox,
+    interactiveClient: true,
+    withSuspendedSource: async (task) => {
+      try {
+        return await task();
+      } finally {
+        await watched.reload();
+      }
+    },
   });
   const sessions = new Set<EmbeddedSession>();
   return {
     watched,
     async createSession(): Promise<SessionHandle> {
-      const session = await createSession(watched.agent);
+      const session = await createSession(watched.agent, { identity: LOCAL_DEV_IDENTITY });
       sessions.add(session);
       return session;
     },
@@ -78,6 +113,8 @@ export async function startInProcessDev(
       sessions.clear();
       await Promise.allSettled(open.map((session) => session.close()));
       await watched.close();
+      restoreCapability();
+      restoreEveDev();
     },
   };
 }
