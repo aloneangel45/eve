@@ -270,7 +270,7 @@ Run deploy carefully.
     }
   });
 
-  it("refuses a workflow tool when a session first asks for it", async () => {
+  it("runs a defineWorkflowTool in process without eve build", async () => {
     const app = await createAppRoot("eve-load-agent-workflow-", {
       files: {
         "agent/agent.ts": dynamicModelSource(),
@@ -289,13 +289,28 @@ export default defineWorkflowTool({
     });
     const session = await createSession(await loadAgent(app.agentRoot));
     try {
-      const recorded = recordingModel();
-      (globalThis as Record<string, unknown>)[MODEL_GLOBAL] = recorded.model;
-      const result = await (await session.send("Ship it.")).result();
-      expect(result.status).toBe("failed");
-      expect(result.error?.message).toContain(
-        "tools/ship.ts is a workflow tool, which needs the agent's build (eve build)",
+      let step = 0;
+      let observedToolOutput: unknown;
+      (globalThis as Record<string, unknown>)[MODEL_GLOBAL] = markMockModel(
+        new MockLanguageModelV4({
+          doStream: async (options) => {
+            step += 1;
+            if (step === 1) {
+              return toolCallStreamResult({
+                input: "{}",
+                toolCallId: "call_ship",
+                toolName: "ship",
+              });
+            }
+            const toolMessages = options.prompt.filter((m) => m.role === "tool");
+            observedToolOutput = toolMessages;
+            return textStreamResult("Shipped!");
+          },
+        }),
       );
+      const result = await (await session.send("Ship it.")).result();
+      expect(result.status).toBe("completed");
+      expect(JSON.stringify(observedToolOutput)).toContain('"shipped":true');
     } finally {
       await session.close();
     }

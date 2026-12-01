@@ -86,47 +86,38 @@ export function createInProcessDevelopmentServer(
   appRoot: string,
   options: DevelopmentServerOptions = {},
 ): DevelopmentServer {
-  let fallback: DevelopmentServer | undefined;
   let watched: WatchedAgent | undefined;
   let httpServer: InProcessHttpServerHandle | undefined;
 
   return {
     async start(): Promise<DevelopmentServerHandle> {
-      const skipInProcess = process.env.EVE_DEV_SERVER === "1" || options.resume === true;
-      if (!skipInProcess) {
-        try {
-          const dev = await startInProcessDev({
-            appRoot,
-            developmentExtensions: options.developmentExtensions,
-          });
-          watched = dev.watched;
-          httpServer = await startInProcessHttpServer({
-            agent: dev.watched.agent,
-            host: options.host,
-            port: options.port,
-          });
-          return {
-            appRoot,
-            kind: "started",
-            url: httpServer.url,
-          };
-        } catch (error) {
-          await httpServer?.close().catch(() => undefined);
-          await watched?.close().catch(() => undefined);
-          httpServer = undefined;
-          watched = undefined;
-          if (!(error instanceof NeedsBuildError)) throw error;
-        }
+      try {
+        const dev = await startInProcessDev({
+          appRoot,
+          developmentExtensions: options.developmentExtensions,
+        });
+        watched = dev.watched;
+        httpServer = await startInProcessHttpServer({
+          agent: dev.watched.agent,
+          host: options.host,
+          port: options.port,
+        });
+        return {
+          appRoot,
+          kind: "started",
+          url: httpServer.url,
+        };
+      } catch (error) {
+        await httpServer?.close().catch(() => undefined);
+        await watched?.close().catch(() => undefined);
+        httpServer = undefined;
+        watched = undefined;
+        throw error;
       }
-      const { createDevelopmentServer } =
-        await import("#internal/nitro/host/start-development-server.js");
-      fallback = createDevelopmentServer(appRoot, options);
-      return await fallback.start();
     },
     async close(): Promise<void> {
       await httpServer?.close();
       await watched?.close();
-      await fallback?.close();
     },
   };
 }

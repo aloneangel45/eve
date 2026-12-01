@@ -20,6 +20,7 @@ import { type AgentSourceManifest, type MemorySourceRef, sourcesOf } from "#disc
 import { type DynamicContext, dynamicEvaluate, isDynamicSentinel } from "#dynamic/definition.js";
 import { importReloadableModule } from "#embed/import-ts-module.js";
 import { NeedsBuildError } from "#embed/needs-build-error.js";
+import { registerCodeWorkflow, type WorkflowFunction } from "#execution/in-process/runs.js";
 import { memoryDefinition, memoryToolsDefinition } from "#memory/definition.js";
 import { type AgentDefinition, isDefinedAgent } from "#public/definitions/agent.js";
 import type { SandboxSelector } from "#public/definitions/sandbox.js";
@@ -34,8 +35,12 @@ import type { SessionAgent } from "#runtime/sessions/session-agent.js";
 import type { ResolvedHookDefinition, ResolvedMemoryDefinition } from "#runtime/types.js";
 import type { PublicAgentDynamicModelResult } from "#shared/agent-definition.js";
 import type { ModuleSourceRef } from "#shared/source-ref.js";
+import { readWorkflowFunctionId } from "#shared/workflow-function-id.js";
 import type { ToolDefinition } from "#tools/definition.js";
-import { isWorkflowToolDefinition } from "#tools/workflow-definition.js";
+import {
+  isWorkflowToolDefinition,
+  readWorkflowToolEntryPoints,
+} from "#tools/workflow-definition.js";
 
 // oxlint-disable-next-line typescript/no-explicit-any -- any tool, whatever its input and output.
 type AnyTool = ToolDefinition<any, any>;
@@ -458,11 +463,18 @@ function lazyTool(
   const load = lazy<AnyTool | null>(manifest, source, appRoot, cacheBust);
   return async (ctx: DynamicContext) => {
     const tool = await load(ctx);
-    if (isWorkflowToolDefinition(tool)) {
-      throw new NeedsBuildError(
-        `${where(manifest)}: ${source.logicalPath} is a workflow tool, which needs the agent's build (eve build): Workflow transforms its steps.`,
-        { logicalPath: source.logicalPath, reason: "workflow-tool" },
-      );
+    if (tool !== null && isWorkflowToolDefinition(tool)) {
+      const [entryPoint] = readWorkflowToolEntryPoints(tool);
+      const fn = entryPoint === undefined ? undefined : Reflect.get(tool, entryPoint);
+      if (typeof fn === "function") {
+        const workflowId =
+          readWorkflowFunctionId(fn) ??
+          `code-workflow:${manifest.agentId}:${source.logicalPath}:${entryPoint}`;
+        if (readWorkflowFunctionId(fn) === undefined) {
+          Object.defineProperty(fn, "workflowId", { configurable: true, value: workflowId });
+        }
+        registerCodeWorkflow(workflowId, fn as WorkflowFunction);
+      }
     }
     return tool;
   };
